@@ -1,0 +1,47 @@
+# お店のマスタデータを毎月作り直して Releases に置く（配布用の公開リポジトリ navi-master に置く）
+# 置き場所: .github/workflows/build.yml（build_places.py と genres.py はリポジトリの直下）
+name: build-master
+on:
+  schedule:
+    - cron: "17 18 3 * *"   # 毎月4日 3:17（日本時間）
+  workflow_dispatch:
+    inputs:
+      codes:
+        description: "作る都道府県（例: JP-10 JP-11。空なら全部）"
+        required: false
+        default: "all"
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install duckdb sudachipy sudachidict_core
+      - name: 最新の元データの版を調べる
+        run: |
+          REL=$(curl -s "https://overturemaps-us-west-2.s3.amazonaws.com/?list-type=2&prefix=release/&delimiter=/" | grep -oE "release/[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+" | sort | tail -1 | cut -d/ -f2)
+          test -n "$REL" && echo "OVERTURE_RELEASE=$REL" >> "$GITHUB_ENV"
+      - name: 作る
+        run: python3 build_places.py ${{ github.event.inputs.codes || 'all' }}
+      - name: 件数の確かめ（少なすぎる物があれば止める）
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          m = json.load(open("out/manifest.json"))
+          bad = [p["code"] for p in m["prefs"] if p["count"] < 5000]
+          print(len(m["prefs"]), "都道府県", sum(p["count"] for p in m["prefs"]), "件")
+          sys.exit(f"件数が少ない: {bad}" if bad else 0)
+          PY
+      - name: Releases に置く
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="data-$(date -u +%Y%m%d-%H%M)"
+          gh release create "$TAG" out/*.db.gz out/manifest.json --title "$TAG" --notes "Overture Maps ${OVERTURE_RELEASE}" --latest
+          # 古い版は3つまで残す
+          gh release list --limit 50 --json tagName -q '.[].tagName' | grep '^data-' | tail -n +4 | xargs -r -n1 gh release delete --yes --cleanup-tag
