@@ -1,4 +1,4 @@
-"""OpenStreetMap から公共施設と、道の高さ・幅・重さの制限（役所・公民館・学校・消防・警察・図書館・体育館・福祉施設など）を取り出す。
+"""OpenStreetMap から公共施設と、道の高さ・幅・重さ・長さの制限（役所・公民館・学校・消防・警察・図書館・体育館・福祉施設など）を取り出す。
 
 Overture Maps は店に強く公共施設が薄いので、新しさの点でも OpenStreetMap で補う。
 Geofabrik の地方ごとの全データ（毎日更新）を取り、osmium-tool で必要な物だけに絞り、1行1件の JSON（osm_public.ndjson）にする。
@@ -32,10 +32,10 @@ FILTERS = [
     "nwr/office=government",
     "nwr/leisure=sports_centre,stadium,swimming_pool",
     # 高さ・幅・重さの制限（道・ガード下・橋・トンネル・門など）
-    "nw/maxheight", "nw/maxwidth", "nw/maxweight",
+    "nw/maxheight", "nw/maxwidth", "nw/maxweight", "nw/maxlength",
 ]
 
-LIMIT_TAGS = {"maxheight": "max_height", "maxwidth": "max_width", "maxweight": "max_weight"}
+LIMIT_TAGS = {"maxheight": "max_height", "maxwidth": "max_width", "maxweight": "max_weight", "maxlength": "max_length"}
 _NUM = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(m|t|st|ft|')?\s*$", re.I)
 _FEET = re.compile(r"^\s*([0-9]+)\s*'\s*(?:([0-9]+)\s*\")?\s*$")
 
@@ -55,8 +55,8 @@ def limit_value(text: str, kind: str):
         v *= 0.3048
     if unit == "st":
         v *= 0.907
-    # ありえない値は捨てる（高さ・幅 0.5〜10m、重さ 0.5〜100t）
-    lo, hi = (0.5, 100.0) if kind == "max_weight" else (0.5, 10.0)
+    # ありえない値は捨てる（高さ・幅 0.5〜10m、長さ 1〜30m、重さ 0.5〜100t）
+    lo, hi = {"max_weight": (0.5, 100.0), "max_length": (1.0, 30.0)}.get(kind, (0.5, 10.0))
     return round(v, 2) if lo <= v <= hi else None
 
 
