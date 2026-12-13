@@ -26,3 +26,7 @@ python3 build_places.py all            # 全都道府県
 毎月4日に GitHub Actions が作り直し、Releases の latest に置く。アプリの既定の配布元は
 `https://github.com/GROWS-UP/navi-master/releases/latest/download`。
 アプリは 設定「データの自動更新」（切・1週間・1か月）の間隔で一覧を確かめ、取り込み済みの都道府県のうち新しくなった分だけ、指紋（sha256）を確かめてから入れ替える。
+
+## 高さ・幅・重さの制限（2026-12-13 追加）
+- `osm_public.py` が OpenStreetMap の maxheight・maxwidth・maxweight を `osm_limits.ndjson` に出し、`build_places.py` が mark の表に kind `max_height`・`max_width`・`max_weight`（name は数。m または t）で入れる。
+- アプリは、登録した車両の寸法を超える制限が道順の上にあれば注意（寸法制限）を出す。

@@ -1,4 +1,4 @@
-"""OpenStreetMap から公共施設（役所・公民館・学校・消防・警察・図書館・体育館・福祉施設など）を取り出す。
+"""OpenStreetMap から公共施設と、道の高さ・幅・重さの制限（役所・公民館・学校・消防・警察・図書館・体育館・福祉施設など）を取り出す。
 
 Overture Maps は店に強く公共施設が薄いので、新しさの点でも OpenStreetMap で補う。
 Geofabrik の地方ごとの全データ（毎日更新）を取り、osmium-tool で必要な物だけに絞り、1行1件の JSON（osm_public.ndjson）にする。
@@ -19,9 +19,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import genres  # noqa: E402
 
-REGIONS = ["hokkaido", "tohoku", "kanto", "chubu", "kinki", "chugoku", "shikoku", "kyushu"]
+REGIONS = ["hokkaido", "tohoku", "kanto", "chubu", "kansai", "chugoku", "shikoku", "kyushu"]
 BASE = "https://download.geofabrik.de/asia/japan/{}-latest.osm.pbf"
 OUT = os.path.join(HERE, "osm_public.ndjson")
+# 高さ・幅・重さの制限（車両の寸法を道順で確かめる）。build_places.py が mark の表に入れる
+OUT_LIMITS = os.path.join(HERE, "osm_limits.ndjson")
 WORK = os.environ.get("OSM_WORK", os.path.join(HERE, "osm_work"))
 
 # osmium tags-filter に渡す条件（名前のある物だけを後で使う）
@@ -29,7 +31,53 @@ FILTERS = [
     "nwr/amenity=townhall,community_centre,fire_station,police,library,courthouse,school,kindergarten,college,university,social_facility,hospital",
     "nwr/office=government",
     "nwr/leisure=sports_centre,stadium,swimming_pool",
+    # 高さ・幅・重さの制限（道・ガード下・橋・トンネル・門など）
+    "nw/maxheight", "nw/maxwidth", "nw/maxweight",
 ]
+
+LIMIT_TAGS = {"maxheight": "max_height", "maxwidth": "max_width", "maxweight": "max_weight"}
+_NUM = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(m|t|st|ft|')?\s*$", re.I)
+_FEET = re.compile(r"^\s*([0-9]+)\s*'\s*(?:([0-9]+)\s*\")?\s*$")
+
+
+def limit_value(text: str, kind: str):
+    """制限の値（m または t）。「2.5」「2.5 m」「8'6"」「20 t」など。none・default などの数でない物は None"""
+    t = (text or "").strip().replace(",", ".")
+    f = _FEET.match(t)
+    if f and kind != "max_weight":
+        return round((int(f.group(1)) * 12 + int(f.group(2) or 0)) * 0.0254, 2)
+    m = _NUM.match(t)
+    if not m:
+        return None
+    v = float(m.group(1))
+    unit = (m.group(2) or "").lower()
+    if unit in ("ft", "'"):
+        v *= 0.3048
+    if unit == "st":
+        v *= 0.907
+    # ありえない値は捨てる（高さ・幅 0.5〜10m、重さ 0.5〜100t）
+    lo, hi = (0.5, 100.0) if kind == "max_weight" else (0.5, 10.0)
+    return round(v, 2) if lo <= v <= hi else None
+
+
+def limits_of(f: dict):
+    """1つの物から、制限の点（kind, 値, 緯度, 経度）。線は真ん中の点、点はそのまま"""
+    tags = f.get("properties") or {}
+    geom = f.get("geometry") or {}
+    t, c = geom.get("type"), geom.get("coordinates")
+    if t == "Point":
+        at = (c[0], c[1])
+    elif t == "LineString" and c:
+        at = tuple(c[len(c) // 2])
+    else:
+        at = center(geom)
+    if not at:
+        return
+    for tag, kind in LIMIT_TAGS.items():
+        if tag in tags:
+            v = limit_value(str(tags[tag]), kind)
+            if v is not None:
+                yield {"kind": kind, "value": v, "lat": round(at[1], 6), "lon": round(at[0], 6)}
 
 _JA = re.compile(r"[ぁ-ゖァ-ヶ一-鿿]")
 _SPORT_OK = ("体育館", "武道館", "運動", "競技場", "球場", "アリーナ", "体育センター", "スポーツセンター", "スポーツ広場", "プール")
@@ -98,7 +146,8 @@ def center(geom: dict):
     return sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)
 
 
-def parse(lines):
+def parse(lines, limits=None):
+    """公共施設を返す。limits（リスト）を渡すと、制限の点をそこへ足す"""
     for line in lines:
         line = line.strip().lstrip("\x1e")
         if not line:
@@ -108,6 +157,8 @@ def parse(lines):
         except ValueError:
             continue
         tags = f.get("properties") or {}
+        if limits is not None and any(k in tags for k in LIMIT_TAGS):
+            limits.extend(limits_of(f))
         name = name_of(tags)
         if not name:
             continue
@@ -118,11 +169,12 @@ def parse(lines):
 
 
 def extract(region: str) -> str:
+    print(f"OpenStreetMap {region} の取得", flush=True)
     os.makedirs(WORK, exist_ok=True)
     pbf, small, seq = (os.path.join(WORK, f"{region}{x}") for x in (".osm.pbf", "-pub.osm.pbf", "-pub.geojsonseq"))
     urllib.request.urlretrieve(BASE.format(region), pbf)
     subprocess.run(["osmium", "tags-filter", pbf, *FILTERS, "-o", small, "--overwrite"], check=True)
-    subprocess.run(["osmium", "export", small, "-f", "geojsonseq", "--geometry-types=point,polygon", "-o", seq, "--overwrite"], check=True)
+    subprocess.run(["osmium", "export", small, "-f", "geojsonseq", "--geometry-types=point,linestring,polygon", "-o", seq, "--overwrite"], check=True)
     os.remove(pbf)
     return seq
 
@@ -130,13 +182,18 @@ def extract(region: str) -> str:
 def main(argv):
     seqs = argv[1:] if argv[:1] == ["--parse"] else [extract(r) for r in REGIONS]
     n = 0
+    limits = []
     with open(OUT, "w", encoding="utf-8") as out:
         for s in seqs:
             with open(s, encoding="utf-8") as f:
-                for row in parse(f):
+                for row in parse(f, limits):
                     out.write(json.dumps(row, ensure_ascii=False) + "\n")
                     n += 1
+    with open(OUT_LIMITS, "w", encoding="utf-8") as out:
+        for row in limits:
+            out.write(json.dumps(row, ensure_ascii=False) + "\n")
     print(f"公共施設 {n} 件 → {OUT}")
+    print(f"高さ・幅・重さの制限 {len(limits)} 件 → {OUT_LIMITS}")
 
 
 if __name__ == "__main__":

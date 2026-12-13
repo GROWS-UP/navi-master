@@ -119,7 +119,30 @@ def connect():
             columns={{name:'VARCHAR', label:'VARCHAR', addr:'VARCHAR', phone:'VARCHAR', lat:'DOUBLE', lon:'DOUBLE'}})""")
     else:
         con.execute("CREATE TABLE osm_public(name VARCHAR, label VARCHAR, addr VARCHAR, phone VARCHAR, lat DOUBLE, lon DOUBLE)")
+    # 高さ・幅・重さの制限（osm_public.py が作る JSON）。mark の表に入れる
+    lim = os.environ.get("OSM_LIMITS", os.path.join(HERE, "osm_limits.ndjson"))
+    con.execute("DROP TABLE IF EXISTS osm_limits")
+    if os.path.exists(lim) and os.path.getsize(lim) > 0:
+        con.execute(f"""CREATE TABLE osm_limits AS SELECT kind, value, lat, lon
+            FROM read_json_auto('{lim}', format='newline_delimited', columns={{kind:'VARCHAR', value:'DOUBLE', lat:'DOUBLE', lon:'DOUBLE'}})""")
+    else:
+        con.execute("CREATE TABLE osm_limits(kind VARCHAR, value DOUBLE, lat DOUBLE, lon DOUBLE)")
     return con
+
+
+def fetch_limits(con, code: str):
+    """都道府県の境界の中にある 高さ・幅・重さの制限。mark の行の形（kind, 値, key, yomi, 緯度, 経度）"""
+    rows = con.execute(f"""
+        SELECT o.kind, o.value, o.lat, o.lon FROM osm_limits o, (SELECT geometry g FROM region WHERE code='{code}') q
+        WHERE ST_Contains(q.g, ST_Point(o.lon, o.lat))""").fetchall()
+    seen, out = set(), []
+    for kind, value, lat, lon in rows:
+        key = (kind, round(lat * 1e5), round(lon * 1e5))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((kind, f"{value:g}", "", "", key[1], key[2]))
+    return out
 
 
 def fetch_osm(con, code: str):
@@ -268,7 +291,7 @@ def addresses(code: str):
 
 def build(con, code: str) -> dict:
     pref_name, rows = fetch(con, code)
-    marks = crossings(fetch_marks(con, code))
+    marks = crossings(fetch_marks(con, code)) + fetch_limits(con, code)
     isj_ver, town_rows, block_rows = addresses(code)
     items = []
     for name, cat, tax, freeform, locality, phone, conf, status, lon, lat in rows:
@@ -322,7 +345,7 @@ def build(con, code: str) -> dict:
     )
     built = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta = {"schema": str(SCHEMA), "code": code, "name": pref_name, "release": RELEASE, "built_at": built, "count": str(len(kept)),
-            "signals": str(sum(1 for m in marks if m[0] == "signal")), "junctions": str(sum(1 for m in marks if m[0] != "signal")),
+            "signals": str(sum(1 for m in marks if m[0] == "signal")), "junctions": str(sum(1 for m in marks if m[0] in ("junction", "rest"))), "limits": str(sum(1 for m in marks if m[0].startswith("max_"))),
             "towns": str(len(town_rows)), "blocks": str(len(block_rows)), "address_version": isj_ver,
             "source": "Overture Maps Foundation (CDLA-Permissive-2.0 / Apache-2.0), OpenStreetMap contributors (ODbL, 公共施設と信号), 位置参照情報 国土交通省"}
     db.executemany("INSERT INTO meta VALUES(?,?)", meta.items())
@@ -338,6 +361,7 @@ def build(con, code: str) -> dict:
             "raw_bytes": raw, "sha256": sha, "release": RELEASE, "built_at": built,
             "signals": sum(1 for m in marks if m[0] == "signal"), "named_signals": sum(1 for m in marks if m[0] == "signal" and m[1]),
             "junctions": sum(1 for m in marks if m[0] == "junction"), "rests": sum(1 for m in marks if m[0] == "rest"),
+            "limits": sum(1 for m in marks if m[0].startswith("max_")),
             "towns": len(town_rows), "blocks": len(block_rows),
             "osm_public": len(osm_items), "with_addr": sum(1 for r in kept if r[3]), "with_phone": sum(1 for r in kept if r[4]), "source_rows": len(rows)}
     print(json.dumps(info, ensure_ascii=False))
