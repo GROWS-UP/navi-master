@@ -172,7 +172,8 @@ def extract(region: str) -> str:
     print(f"OpenStreetMap {region} の取得", flush=True)
     os.makedirs(WORK, exist_ok=True)
     pbf, small, seq = (os.path.join(WORK, f"{region}{x}") for x in (".osm.pbf", "-pub.osm.pbf", "-pub.geojsonseq"))
-    urllib.request.urlretrieve(BASE.format(region), pbf)
+    # 一時的な通信の失敗に備えて、curl で再試行する（IPv4 を使う）
+    subprocess.run(["curl", "-4", "-fsSL", "--retry", "6", "--retry-delay", "20", "--retry-all-errors", "-o", pbf, BASE.format(region)], check=True)
     subprocess.run(["osmium", "tags-filter", pbf, *FILTERS, "-o", small, "--overwrite"], check=True)
     subprocess.run(["osmium", "export", small, "-f", "geojsonseq", "--geometry-types=point,linestring,polygon", "-o", seq, "--overwrite"], check=True)
     os.remove(pbf)
