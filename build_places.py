@@ -110,7 +110,23 @@ def connect():
         SELECT region AS code, names.primary AS name, bbox, geometry
         FROM read_parquet('{BASE}/theme=divisions/type=division_area/*', hive_partitioning=0)
         WHERE country='JP' AND subtype='region' AND bbox.xmin > 120 AND bbox.xmax < 155 AND bbox.ymin > 20 AND bbox.ymax < 47""")
+    # OpenStreetMap の公共施設（osm_public.py が作る JSON）。あれば Overture より優先して入れる
+    osm = os.environ.get("OSM_PUBLIC", os.path.join(HERE, "osm_public.ndjson"))
+    con.execute("DROP TABLE IF EXISTS osm_public")
+    if os.path.exists(osm) and os.path.getsize(osm) > 0:
+        con.execute(f"""CREATE TABLE osm_public AS SELECT name, label, addr, phone, lat, lon
+            FROM read_json_auto('{osm}', format='newline_delimited',
+            columns={{name:'VARCHAR', label:'VARCHAR', addr:'VARCHAR', phone:'VARCHAR', lat:'DOUBLE', lon:'DOUBLE'}})""")
+    else:
+        con.execute("CREATE TABLE osm_public(name VARCHAR, label VARCHAR, addr VARCHAR, phone VARCHAR, lat DOUBLE, lon DOUBLE)")
     return con
+
+
+def fetch_osm(con, code: str):
+    """都道府県の境界の中にある OpenStreetMap の公共施設"""
+    return con.execute(f"""
+        SELECT o.name, o.label, o.addr, o.phone, o.lat, o.lon FROM osm_public o, (SELECT geometry g FROM region WHERE code='{code}') q
+        WHERE ST_Contains(q.g, ST_Point(o.lon, o.lat))""").fetchall()
 
 
 def fetch(con, code: str):
@@ -261,6 +277,19 @@ def build(con, code: str) -> dict:
             continue
         lab = genres.label(tax, cat, name)
         items.append((conf or 0, name, fold(name), tidy_addr(freeform, locality, pref_name), tidy_phone(phone), lab, genres.group(lab), lat, lon))
+    # OpenStreetMap の公共施設（新しい）。Overture の同じ施設は外す
+    osm_rows = fetch_osm(con, code)
+    osm_items = [(0.95, n, fold(n), tidy_addr(a, None, pref_name), tidy_phone(p), lab, genres.group(lab), la, lo) for n, lab, a, p, la, lo in osm_rows]
+    if osm_items:
+        public = genres.PUBLIC_LABELS
+        def same_facility(r):
+            if r[5] not in public:
+                return False
+            for o in osm_items:
+                if abs(o[7] - r[7]) < 0.002 and abs(o[8] - r[8]) < 0.002 and dist_m(o[7], o[8], r[7], r[8]) < 150 and (o[2] in r[2] or r[2] in o[2]):
+                    return True
+            return False
+        items = [r for r in items if not same_facility(r)] + osm_items
     # 同じ名前で近い物は1つにまとめる（確からしさの高い方、住所や電話番号のある方を残す）
     items.sort(key=lambda r: (-(r[0]), -len(r[3]), -len(r[4])))
     kept, seen = [], {}
@@ -295,7 +324,7 @@ def build(con, code: str) -> dict:
     meta = {"schema": str(SCHEMA), "code": code, "name": pref_name, "release": RELEASE, "built_at": built, "count": str(len(kept)),
             "signals": str(sum(1 for m in marks if m[0] == "signal")), "junctions": str(sum(1 for m in marks if m[0] != "signal")),
             "towns": str(len(town_rows)), "blocks": str(len(block_rows)), "address_version": isj_ver,
-            "source": "Overture Maps Foundation (CDLA-Permissive-2.0 / Apache-2.0), OpenStreetMap contributors (ODbL), 位置参照情報 国土交通省"}
+            "source": "Overture Maps Foundation (CDLA-Permissive-2.0 / Apache-2.0), OpenStreetMap contributors (ODbL, 公共施設と信号), 位置参照情報 国土交通省"}
     db.executemany("INSERT INTO meta VALUES(?,?)", meta.items())
     db.executescript("CREATE INDEX place_lat ON place(lat); CREATE INDEX place_grp ON place(grp, lat); CREATE INDEX place_phone ON place(phone); CREATE INDEX mark_lat ON mark(lat); CREATE INDEX town_city ON town(city);")
     db.commit()
@@ -310,7 +339,7 @@ def build(con, code: str) -> dict:
             "signals": sum(1 for m in marks if m[0] == "signal"), "named_signals": sum(1 for m in marks if m[0] == "signal" and m[1]),
             "junctions": sum(1 for m in marks if m[0] == "junction"), "rests": sum(1 for m in marks if m[0] == "rest"),
             "towns": len(town_rows), "blocks": len(block_rows),
-            "with_addr": sum(1 for r in kept if r[3]), "with_phone": sum(1 for r in kept if r[4]), "source_rows": len(rows)}
+            "osm_public": len(osm_items), "with_addr": sum(1 for r in kept if r[3]), "with_phone": sum(1 for r in kept if r[4]), "source_rows": len(rows)}
     print(json.dumps(info, ensure_ascii=False))
     return info
 
@@ -326,7 +355,7 @@ def main(argv):
         info = build(con, code)
         manifest["prefs"] = sorted([p for p in manifest["prefs"] if p["code"] != code] + [info], key=lambda p: p["code"])
     manifest.update({"schema": SCHEMA, "release": RELEASE, "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                     "source": "Overture Maps Foundation (CDLA-Permissive-2.0 / Apache-2.0), OpenStreetMap contributors (ODbL), 位置参照情報 国土交通省"})
+                     "source": "Overture Maps Foundation (CDLA-Permissive-2.0 / Apache-2.0), OpenStreetMap contributors (ODbL, 公共施設と信号), 位置参照情報 国土交通省"})
     json.dump(manifest, open(mpath, "w"), ensure_ascii=False, indent=1)
 
 

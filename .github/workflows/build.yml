@@ -22,6 +22,9 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install duckdb sudachipy sudachidict_core
+      - run: sudo apt-get update && sudo apt-get install -y osmium-tool
+      - name: OpenStreetMap の公共施設を取る（役所・公民館・学校・消防・警察・図書館・体育館・福祉施設。毎月、最新）
+        run: python3 osm_public.py
       - name: 最新の元データの版を調べる
         run: |
           REL=$(curl -s "https://overturemaps-us-west-2.s3.amazonaws.com/?list-type=2&prefix=release/&delimiter=/" | grep -oE "release/[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+" | sort | tail -1 | cut -d/ -f2)
@@ -42,6 +45,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="data-$(date -u +%Y%m%d-%H%M)"
-          gh release create "$TAG" out/*.db.gz out/manifest.json --title "$TAG" --notes "Overture Maps ${OVERTURE_RELEASE}" --latest
+          gh release create "$TAG" out/*.db.gz out/manifest.json --title "$TAG" --notes "Overture Maps ${OVERTURE_RELEASE} / OpenStreetMap $(date -u +%Y-%m-%d)" --latest
           # 古い版は3つまで残す
           gh release list --limit 50 --json tagName -q '.[].tagName' | grep '^data-' | tail -n +4 | xargs -r -n1 gh release delete --yes --cleanup-tag
